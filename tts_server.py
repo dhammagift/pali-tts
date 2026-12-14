@@ -7,7 +7,7 @@ POST /memo        body: {"segments": [...], "voice", "rate", "delay": s, "end_de
                   -> audio/mpeg: the lines with silences of any length between them (Memo page download;
                   Google's SSML stops at 10 s pauses)
 GET  /health, /voices
-GET  /offline/pali-ipa.json, /offline/pali-tts.js, /offline/<voice>.onnx(.json): what DG needs to read on the device
+GET  /offline/pali-ipa.json, /offline/pali-tts.js, /offline/commas-pi.json, /offline/<voice>.onnx(.json): what DG needs to read on the device
      with no network (web/pali-tts.js + onnxruntime-web): the rules as data, the engine, the model; for the en/ru voices
      also /offline/espeak.mjs + espeak.wasm (web/espeak) and /offline/espeak-<core|en|ru>.bin (piper's espeak-ng-data)
 Reachable from the internet through Apache/Cloudflare (like Google's TTS API): CORS is open and each
@@ -38,6 +38,17 @@ from piper import PiperVoice, SynthesisConfig
 
 from pali_ipa import export, to_ipa, to_script, tune
 from respell import en_expand, en_phonemes, export as respell_export, respell, ru_phonemes
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'commas'))
+from build_table import add_commas
+
+# Pauses by meaning in the 4 Nikāyas' long comma-less runs (round 66, owner 2026-12-14: «намного лучше, драматически»):
+# commas the voice reads, DG's text untouched. The same table goes to the device as /offline/commas-pi.json.
+COMMAS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'commas', 'commas4n.json')
+COMMAS_RAW = open(COMMAS_FILE, 'rb').read() if os.path.exists(COMMAS_FILE) else b'{}'
+COMMAS = json.loads(COMMAS_RAW)
+COMMAS_GZ = __import__('gzip').compress(COMMAS_RAW, 9)
+COMMAS_TAG = hashlib.sha1(COMMAS_RAW).hexdigest()[:12]
 
 RULES_VERSION = 'r81'  # bump when pali_ipa rules change, so cached mp3 are not reused (r77: Ана́тхапиндика; r79: Russian stress by context, ru_stress_ctx.json; r80: умо́м, воды́-; r81: воды́ everywhere but after a plural word)
 MAX_CHARS = 2000
@@ -358,6 +369,8 @@ def synth_pcm(text, vid, rate):
     parts = []
     if lang == 'en':  # before the sentence split, or "Ven." ends a sentence and is never expanded (owner 2026-10-17)
         text = en_expand(text)
+    if lang.startswith('pi'):
+        text = add_commas(text, COMMAS)
     for sent, pause in pieces(text):
         if lang.startswith('pi'):
             ipa = to_ipa(sent, full_a=True)
@@ -530,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             # 'engine': pali-tts.js's hash - a device holding an older engine fetches it again
             engine = hashlib.sha1(open(os.path.join(web, 'pali-tts.js'), 'rb').read()).hexdigest()[:12]
             return self.reply(200, {'rules': RULES_VERSION, 'engine': engine, 'data': export(), 'respell': respell_export(),
+                                    'commas': {'tag': COMMAS_TAG, 'bytes': len(COMMAS_RAW), 'gz': len(COMMAS_GZ)},
                                     'espeak': {'code': sum(os.path.getsize(os.path.join(web, 'espeak', f)) for f in ('espeak.mjs', 'espeak.wasm')),
                                                'tag': str(int(max(os.path.getmtime(os.path.join(web, 'espeak', f)) for f in ('espeak.mjs', 'espeak.wasm')))),
                                                **{pack: len(espeak_pack(pack)) for pack in ESPEAK_PACKS},
@@ -538,6 +552,8 @@ class Handler(BaseHTTPRequestHandler):
                       **({'license': 'All rights reserved'} if vid in OWN_VOICES else {}), **({'gain': GAIN[vid]} if vid in GAIN else {}),
                       'tag': f'{int(os.path.getmtime(model(vid)))}'} for vid in offered}})
         m = re.fullmatch(r'([a-z]+)\.onnx(\.json)?', name)
+        if name == 'commas-pi.json':  # {run: [word indices]}: web/pali-tts.js makePali(data, commas)
+            return self.send_bytes(COMMAS_RAW, 'application/json', COMMAS_GZ)
         if name == 'pali-tts.js':
             path, ctype = os.path.join(web, 'pali-tts.js'), 'text/javascript'
         elif name in ('espeak.mjs', 'espeak.wasm'):
@@ -637,7 +653,8 @@ class Handler(BaseHTTPRequestHandler):
         if not text.strip():
             return self.reply(400, {'error': {'message': 'empty text'}})
         gain = f'|g{GAIN[vid]}' if vid in GAIN else ''  # a changed gain must not replay the old mp3
-        key = hashlib.sha1(f'{VOICES[vid][0]}|{RULES_VERSION}|{rate:.2f}|{text}{gain}'.encode()).hexdigest()
+        commas = COMMAS_TAG if VOICES[vid][1].startswith('pi') else ''  # a new comma table re-reads Pali only
+        key = hashlib.sha1(f'{VOICES[vid][0]}|{RULES_VERSION}{commas}|{rate:.2f}|{text}{gain}'.encode()).hexdigest()
         path = os.path.join(CACHE, key + '.mp3')
         if os.path.exists(path):
             os.utime(path)  # recently played: keep it longer

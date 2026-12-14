@@ -1,11 +1,12 @@
 // Pali TTS in the browser (DG offline): the same reading as tts_server.py, on the user's device.
 // The rules are not copied here: makePali() takes pali_ipa.export() as data (GET /api/tts/pali-ipa.json), and this file
 // is only the engine around them. check_js.py runs the corpus through Python and this file; they must agree.
-// Usage: const p = makePali(data); const s = await makeSpeaker(ort, p, modelBytes, modelJson); const {pcm, sr} = await s.speak(text, rate)
+// Usage: const p = makePali(data, commas);  (commas: GET /offline/commas-pi.json, optional)
+// const s = await makeSpeaker(ort, p, modelBytes, modelJson); const {pcm, sr} = await s.speak(text, rate)
 // Translation voices (en/ru): const t = makeTranslation(respellData, p, await loadEspeak(makeEspeakModule, files)), then
 // makeSpeaker(ort, p, modelBytes, modelJson, { translation: t, lang: 'en' | 'ru' }).
 
-export function makePali(d) {
+export function makePali(d, commas = {}) {
   const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   const TOKEN = new RegExp(d.token, 'g'), WORDS = new RegExp(d.words, 'g'), PEYYALA = new RegExp(d.peyyala, 'g');
   const MONO = new RegExp(d.mono_hiatus, 'g');
@@ -64,7 +65,18 @@ export function makePali(d) {
     return ipa.replace(MONO, (m, g1) => g1 === 'sˈoː' ? 'soːoːoː ' : g1 + ', ');
   }
 
-  return { normalize, toIpa, tune };
+  // Pauses by meaning (tts_server COMMAS, commas/build_table.add_commas): a long comma-less run of the 4 Nikāyas
+  // found in the table gets its commas, for the voice only. Same split as runs4n.py.
+  function addCommas(text) {
+    return text.split(/([,.;:?!—…’”‘“])/).map(part => {
+      const ws = part.split(/\s+/).filter(Boolean), m = ws.length >= 6 && has(commas, ws.join(' ')) ? commas[ws.join(' ')] : null;
+      if (!m) return part;
+      const lead = part.slice(0, part.length - part.trimStart().length), trail = part.slice(part.trimEnd().length);
+      return lead + ws.map((w, j) => m.includes(j) ? w + ',' : w).join(' ') + trail;
+    }).join('');
+  }
+
+  return { normalize, toIpa, tune, addCommas };
 }
 
 // Piper's espeak phonemizer (piper-tts 1.8.0 phonemize_espeak.py) on web/espeak (the same espeak-ng commit, built
@@ -331,6 +343,7 @@ export async function makeSpeaker(ort, pali, modelBytes, modelJson, { noise = 0.
     const own = lang === 'pi-own';
     const length = (translation || own ? 1 : 1.15) / rate, parts = [];
     if (translation && lang === 'en') text = translation.enExpand(text);  // before the split, as tts_server: "Ven." ends no sentence
+    if (!translation) text = pali.addCommas(text);  // before the split too: a long sentence is cut at its last comma
     for (const [sent, pause] of pieces(text)) {
       const gap = new Float32Array(Math.trunc(sr * pause));
       if (translation) {  // en/ru: the lone-word trick only for a voice with a json "lead"
